@@ -1,11 +1,14 @@
 import math
 import os
+import sys
 import numpy as np
 import torch
 import torchvision.transforms as T
 from PIL import Image
 from torchvision.transforms.functional import InterpolationMode
-from transformers import AutoModel, AutoTokenizer
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from models.drivelmmo1.src import InternVLChatModel, InternLM2Tokenizer
 
 def split_model(model_name):
     device_map = {}
@@ -118,23 +121,21 @@ def load_image(image_file, input_size=448):
 
 # If you have an 80G A100 GPU, you can put the entire model on a single GPU.
 # Otherwise, you need to load a model using multiple GPUs, please refer to the `Multiple GPUs` section.
-path = "ayeshaishaq/DriveLMMo1"
+weights_path = "./models/drivelmmo1/weights"
 device_map = split_model('InternVL2_5-8B')
 
-model = AutoModel.from_pretrained(
-    path,
+model = InternVLChatModel.from_pretrained(
+    weights_path,
     torch_dtype=torch.bfloat16,
     low_cpu_mem_usage=True,
     use_flash_attn=True,
-    trust_remote_code=True,
     device_map=device_map).eval()
 
-
-tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True, use_fast=False)
+tokenizer = InternLM2Tokenizer.from_pretrained(weights_path, use_fast=False)
 
 
 # set the max number of tiles in `max_num`
-pixel_values = load_image('./multiview/0c601ff2bf004fccafec366b08bf29e2_1e8b732e51b849a484f642c387b75c1b.png').to(torch.bfloat16).cuda()
+pixel_values = load_image('./datasets/drivelmmo1/images/multiview_val/01452fbfbf4543af8acdfd3e8a1ee806_0ba00e2623814934b1b00ec2b461a125.png').to(torch.bfloat16).cuda()
 generation_config = dict(max_new_tokens=1024, do_sample=False)
 
 # single-image single-round conversation (单图单轮对话)

@@ -172,3 +172,30 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Local model checkpoints and generated setup/download logs
+DriveLMMo1/
+*.log
+
+# Local DriveLMM-o1 baseline data generated from nuScenes
+DriveLMMo1_TEST.json
+DriveLMMo1_TEST.jsonl
+nuscenes_test_images/
+multiview_val/
+scripts/tmp/
+results/
+
+# Local caches
+.cache/
+
+# Organized DriveLMM-o1 baseline data
+datasets/drivelmmo1/annotations/DriveLMMo1_TEST.json
+datasets/drivelmmo1/annotations/DriveLMMo1_TEST.jsonl
+datasets/drivelmmo1/images/nuscenes_test_images/
+datasets/drivelmmo1/images/multiview_val/
+datasets/drivelmmo1/manifests/
+logs/
+
+# Large local model assets
+models/drivelmmo1/weights/
+models/drivelmmo1/training_artifacts/

@@ -2,14 +2,15 @@ import os
 import json
 
 # Define input and output file paths
-input_file = "DriveLMMo1_TEST.json"  # Change this to your actual path
-output_file = "DriveLMMo1_TEST.jsonl"  # Change this to your actual path
+input_file = "datasets/drivelmmo1/annotations/DriveLMMo1_TEST.json"  # Change this to your actual path
+output_file = "datasets/drivelmmo1/annotations/DriveLMMo1_TEST.jsonl"  # Change this to your actual path
 # questions_file = "/data2/DriveLM/data/nuscenes/valset_1/valset_dataset.json"
 
 # Read the combined JSON file
 with open(input_file, "r", encoding="utf-8") as f:
     data = json.load(f)
-data = list(data.values())
+if isinstance(data, dict):
+    data = list(data.values())
 
 # Open the output JSONL file for writing
 with open(output_file, "w", encoding="utf-8") as f_out:

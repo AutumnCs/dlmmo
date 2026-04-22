@@ -11,9 +11,32 @@ from functools import partial
 import torch
 import torchvision.transforms as T
 from torchvision.transforms.functional import InterpolationMode
-from transformers import AutoModel, AutoTokenizer
 from PIL import Image
 from tqdm import tqdm
+
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from models.drivelmmo1.src import InternVLChatModel, InternLM2Tokenizer
+from models.drivelmmo1.src.pruning import VISUAL_PRUNING_MODES, VisualPruningConfig
+
+
+def _load_progress_items(progress_path):
+    if not os.path.exists(progress_path):
+        return []
+    items = []
+    with open(progress_path, 'r') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            items.append(json.loads(line))
+    return items
+
+
+def _append_progress_item(progress_path, item):
+    with open(progress_path, 'a') as f:
+        f.write(json.dumps(item, ensure_ascii=False) + '\n')
+        f.flush()
 
 def split_model(model_name):
     device_map = {}
@@ -108,6 +131,26 @@ def expand2square(pil_img, background_color):
         result.paste(pil_img, ((height - width) // 2, 0))
         return result
 
+
+def split_stitched_sixview(image):
+    width, height = image.size
+    cell_width = width // 3
+    cell_height = height // 2
+    cells = []
+    for row in range(2):
+        for col in range(3):
+            cells.append(
+                image.crop(
+                    (
+                        col * cell_width,
+                        row * cell_height,
+                        (col + 1) * cell_width,
+                        (row + 1) * cell_height,
+                    )
+                )
+            )
+    return cells
+
 def build_transform(is_train, input_size, pad2square=False, normalize_type='imagenet'):
     IMAGENET_MEAN = (0.485, 0.456, 0.406)
     IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -130,28 +173,25 @@ def build_transform(is_train, input_size, pad2square=False, normalize_type='imag
 
     return transform
 
-def load_model_and_tokenizer():
-    
-    path = "ayeshaishaq/DriveLMMo1"
+def load_model_and_tokenizer(weights_path="./models/drivelmmo1/weights"):
     device_map = split_model('InternVL2_5-8B')
-    model = AutoModel.from_pretrained(
-        path,
+    model = InternVLChatModel.from_pretrained(
+        weights_path,
         torch_dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
         use_flash_attn=True,
-        trust_remote_code=True,
         device_map=device_map).eval()
 
-    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True, use_fast=False)
+    tokenizer = InternLM2Tokenizer.from_pretrained(weights_path, use_fast=False)
     return model, tokenizer
 
 ds_collections = {
     'DriveLMMo1': {
-        'root': './DriveLMMo1_TEST.jsonl',
+        'root': './datasets/drivelmmo1/annotations/DriveLMMo1_TEST.jsonl',
         'max_new_tokens': 2000,
         'min_new_tokens': 1,
         'split': 'validation',
-        'image_root': './multiview_val'
+        'image_root': './datasets/drivelmmo1/images/multiview_val'
     }
 }
 
@@ -161,16 +201,19 @@ def collate_fn(batches, tokenizer):
     questions = [_['question'] for _ in batches]
     answers = [_['answer'] for _ in batches]
     data_ids = [_['data_id'] for _ in batches]
-    return pixel_values, questions, answers, data_ids
+    image_files = [_['image_file'] for _ in batches]
+    return pixel_values, questions, answers, data_ids, image_files
 
 
 class DriveLMMo1Dataset(torch.utils.data.Dataset):
 
     def __init__(self, root, split, prompt, image_path, point_path=None, input_size=224, dynamic_image_size=False,
-                 use_thumbnail=False, max_num=6, ):
+                 use_thumbnail=False, max_num=6, limit=None, paper_sixview_tiles=False):
         with open(root, 'r') as f:
             self.data = [json.loads(line) for line in f.readlines()]
             # data_val = json.load(f)
+        if limit is not None:
+            self.data = self.data[:limit]
         # merge all dataset
         # self.data = concatenate_datasets(sub_dataset_list)
         self.prompt = prompt
@@ -178,6 +221,7 @@ class DriveLMMo1Dataset(torch.utils.data.Dataset):
         self.dynamic_image_size = dynamic_image_size
         self.use_thumbnail = use_thumbnail
         self.max_num = max_num
+        self.paper_sixview_tiles = paper_sixview_tiles
         self.transform = build_transform(is_train=False, input_size=input_size)
         self.image_path = image_path
         self.point_path = point_path
@@ -195,7 +239,9 @@ class DriveLMMo1Dataset(torch.utils.data.Dataset):
         image = Image.open(image_file).convert('RGB')
         answer = data['conversations'][1]['value'].strip()
 
-        if self.dynamic_image_size:
+        if self.paper_sixview_tiles:
+            images = split_stitched_sixview(image)
+        elif self.dynamic_image_size:
             pil_image = dynamic_preprocess(image, image_size=self.input_size,
                                            use_thumbnail=self.use_thumbnail,
                                            max_num=self.max_num)
@@ -209,7 +255,8 @@ class DriveLMMo1Dataset(torch.utils.data.Dataset):
             'question': self.prompt+'\n<image>\n'+question,
             'pixel_values': pixel_values,
             'answer': answer,
-            'data_id': data_id
+            'data_id': data_id,
+            'image_file': image_file,
         }
 
 
@@ -242,7 +289,34 @@ class InferenceSampler(torch.utils.data.sampler.Sampler):
 def evaluate_chat_model():
     random.seed(args.seed)
     prompt = "When answering the question based on the provided image, follow a structured and logical reasoning process. Organize your response using the format, ensuring each step builds upon the previous one and clearly explains how the image(s) contribute to the solution. Your answer should be structured as Reasoning Steps: (step by step reasoning) Final Answer: (final answer) \n Question: "
+    pruning_config = VisualPruningConfig(
+        mode=args.visual_pruning_mode,
+        fixed_keep_ratio=args.visual_keep_ratio,
+        min_keep_ratio=args.probe_min_keep_ratio,
+        max_keep_ratio=args.probe_max_keep_ratio,
+        target_tokens_after=args.prune_target_tokens_after,
+        budget_center=args.probe_budget_center,
+        budget_scale=args.probe_budget_scale,
+        relevance_temp=args.probe_relevance_temp,
+        view_relevance_temp=args.prune_view_relevance_temp,
+        min_tokens_per_patch=args.prune_min_tokens_per_patch,
+        selector_mode=args.prune_selector_mode,
+        farway_seed_ratio=args.prune_farway_seed_ratio,
+    )
     for ds_name in args.datasets:
+        progress_path = os.path.join(args.out_dir, f'{ds_name}_progress.jsonl')
+        latest_output_path = os.path.join(args.out_dir, f'{ds_name}_latest.json')
+        resumed_items = []
+        completed_ids = set()
+        if args.resume:
+            if torch.distributed.get_world_size() != 1:
+                raise ValueError('--resume currently supports world_size=1 only.')
+            resumed_items = _load_progress_items(progress_path)
+            completed_ids = {item['id'] for item in resumed_items}
+            if torch.distributed.get_rank() == 0:
+                print(
+                    f'[resume] loaded {len(resumed_items)} completed items from {progress_path}'
+                )
         dataset = DriveLMMo1Dataset(
             root=ds_collections[ds_name]['root'],
             split=ds_collections[ds_name]['split'],
@@ -252,7 +326,9 @@ def evaluate_chat_model():
             input_size=image_size,
             dynamic_image_size=args.dynamic,
             use_thumbnail=use_thumbnail,
-            max_num=args.max_num
+            max_num=args.max_num,
+            limit=args.limit,
+            paper_sixview_tiles=args.paper_sixview_tiles,
         )
         dataloader = torch.utils.data.DataLoader(
             dataset=dataset,
@@ -265,8 +341,30 @@ def evaluate_chat_model():
         )
 
         outputs = []
-        for _, (pixel_values, questions, answers, data_ids) in tqdm(enumerate(dataloader)):
+        visual_feature_cache = {}
+        visual_cache_hits = 0
+        visual_cache_misses = 0
+        for idx, (pixel_values, questions, answers, data_ids, image_files) in tqdm(enumerate(dataloader)):
+            if all(data_id in completed_ids for data_id in data_ids):
+                continue
             pixel_values = pixel_values.to(torch.bfloat16).cuda()
+            visual_features = None
+            if args.cache_visual_features:
+                if len(image_files) != 1:
+                    raise ValueError('--cache-visual-features currently supports batch_size=1 only.')
+                cache_key = image_files[0]
+                visual_features = visual_feature_cache.get(cache_key)
+                if visual_features is None:
+                    with torch.no_grad():
+                        visual_features = model.extract_feature(pixel_values).detach()
+                    if args.visual_cache_device == 'cpu':
+                        visual_features = visual_features.cpu()
+                    visual_feature_cache[cache_key] = visual_features
+                    visual_cache_misses += 1
+                else:
+                    visual_cache_hits += 1
+                    if args.visual_cache_device == 'cpu':
+                        visual_features = visual_features.to(pixel_values.device, non_blocking=True)
                         
             generation_config = dict(
                 num_beams=args.num_beams,
@@ -275,23 +373,51 @@ def evaluate_chat_model():
                 do_sample=True if args.temperature > 0 else False,
                 temperature=args.temperature,
             )
-            pred = model.chat(
+            chat_output = model.chat(
                 tokenizer=tokenizer,
                 pixel_values=pixel_values,
                 question=questions[0],
-                generation_config=generation_config
+                generation_config=generation_config,
+                visual_features=visual_features,
+                visual_pruning_config=pruning_config,
+                return_pruning_meta=args.emit_routing_meta,
             )
+            if args.emit_routing_meta:
+                pred, routing_meta = chat_output
+            else:
+                pred = chat_output
+                routing_meta = None
+            if routing_meta is not None and idx < args.log_routing_limit:
+                print(
+                    f"[visual-pruning] {data_ids[0]} mode={routing_meta['mode']} "
+                    f"keep={routing_meta['total_keep_ratio']:.4f} "
+                    f"tokens={routing_meta['tokens_after']}/{routing_meta['tokens_before']} "
+                    f"complexity={routing_meta['complexity_proxy']:.3f}"
+                )
             
 
             preds = [pred]
 
             for question, pred, answer, data_id in zip(questions, preds, answers, data_ids):
-                outputs.append({
+                output_item = {
                     'question': question,
                     'answer': pred,
                     'gt_answers': answer,
                     'id': data_id
-                })
+                }
+                if routing_meta is not None:
+                    output_item['routing'] = routing_meta
+                outputs.append(output_item)
+                if args.resume:
+                    _append_progress_item(progress_path, output_item)
+                    completed_ids.add(data_id)
+
+        if args.cache_visual_features and torch.distributed.get_rank() == 0:
+            print(
+                f'[visual-cache] entries={len(visual_feature_cache)} '
+                f'hits={visual_cache_hits} misses={visual_cache_misses} '
+                f'device={args.visual_cache_device}'
+            )
 
         torch.distributed.barrier()
 
@@ -301,6 +427,10 @@ def evaluate_chat_model():
 
         merged_outputs = [json.loads(_) for _ in merged_outputs]
         merged_outputs = [_ for _ in itertools.chain.from_iterable(merged_outputs)]
+        if args.resume:
+            existing_ids = {item['id'] for item in merged_outputs}
+            resumed_kept = [item for item in resumed_items if item['id'] not in existing_ids]
+            merged_outputs = resumed_kept + merged_outputs
 
         if torch.distributed.get_rank() == 0:
             print(f'Evaluating {ds_name} ...')
@@ -310,6 +440,9 @@ def evaluate_chat_model():
 
             with open(output_path, 'w') as f:
                 json.dump(merged_outputs, f, indent=4)
+            if args.resume:
+                with open(latest_output_path, 'w') as f:
+                    json.dump(merged_outputs, f, indent=4)
             print('Results saved to {}'.format(output_path))
 
 
@@ -324,10 +457,72 @@ if __name__ == '__main__':
     parser.add_argument('--out-dir', type=str, default='results')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--dynamic', action='store_true', default=False)
-    parser.add_argument('--max-num', type=int, default=12)
+    parser.add_argument(
+        '--paper-sixview-tiles',
+        action='store_true',
+        help='split each stitched 3x2 multiview PNG into six 448x448 tiles, giving 6*256=1536 visual tokens for Prune2Drive table matching',
+    )
+    parser.add_argument(
+        '--max-num',
+        type=int,
+        default=None,
+        help='maximum dynamic image patches; default follows model.config.max_dynamic_patch',
+    )
+    parser.add_argument('--limit', type=int, default=None, help='optional per-dataset item limit for smoke runs')
     parser.add_argument('--load-in-8bit', action='store_true')
     parser.add_argument('--load-in-4bit', action='store_true')
     parser.add_argument('--auto', action='store_true')
+    parser.add_argument(
+        '--visual-pruning-mode',
+        type=str,
+        default='full',
+        choices=VISUAL_PRUNING_MODES,
+        help=(
+            'visual token pruning mode; full preserves baseline behavior. '
+            'fixed uses a per-patch topk with fixed keep ratio; '
+            'p2d_mainline_sixview runs the P2D HBR routing on six stitched views.'
+        ),
+    )
+    parser.add_argument('--visual-keep-ratio', type=float, default=1.0, help='per-patch keep ratio for fixed visual pruning')
+    parser.add_argument('--probe-relevance-temp', type=float, default=0.03)
+    parser.add_argument('--probe-min-keep-ratio', type=float, default=0.055)
+    parser.add_argument('--probe-max-keep-ratio', type=float, default=0.13)
+    parser.add_argument(
+        '--prune-target-tokens-after',
+        type=int,
+        default=0,
+        help='optional absolute visual-token budget after pruning; useful for Prune2Drive paper-budget matching',
+    )
+    parser.add_argument('--probe-budget-center', type=float, default=0.72)
+    parser.add_argument('--probe-budget-scale', type=float, default=6.0)
+    parser.add_argument('--prune-min-tokens-per-patch', type=int, default=1)
+    parser.add_argument(
+        '--prune-view-relevance-temp',
+        type=float,
+        default=0.0,
+        help='optional view-level temperature; 0 reuses --probe-relevance-temp to match the P2D core',
+    )
+    parser.add_argument('--prune-selector-mode', type=str, default='farway', choices=['farway', 'topk'])
+    parser.add_argument('--prune-farway-seed-ratio', type=float, default=0.25)
+    parser.add_argument('--emit-routing-meta', action='store_true', help='include visual pruning metadata in output JSON')
+    parser.add_argument('--log-routing-limit', type=int, default=5)
+    parser.add_argument(
+        '--resume',
+        action='store_true',
+        help='append per-sample progress to <dataset>_progress.jsonl and skip completed ids on restart; currently supports world_size=1 only',
+    )
+    parser.add_argument(
+        '--cache-visual-features',
+        action='store_true',
+        help='cache encoded image features by stitched image path to avoid repeated ViT encoding',
+    )
+    parser.add_argument(
+        '--visual-cache-device',
+        type=str,
+        default='cuda',
+        choices=['cuda', 'cpu'],
+        help='where to keep cached visual features; cuda is faster, cpu uses less VRAM',
+    )
     args = parser.parse_args()
 
     if not os.path.exists(args.out_dir):
@@ -345,9 +540,12 @@ if __name__ == '__main__':
 
     torch.cuda.set_device(int(os.getenv('LOCAL_RANK', 0)))
 
-    model, tokenizer = load_model_and_tokenizer()
+    checkpoint_path = args.checkpoint or "./models/drivelmmo1/weights"
+    model, tokenizer = load_model_and_tokenizer(checkpoint_path)
     image_size = model.config.force_image_size or model.config.vision_config.image_size
     use_thumbnail = model.config.use_thumbnail
+    if args.max_num is None:
+        args.max_num = getattr(model.config, 'max_dynamic_patch', 6)
 
     total_params = sum(p.numel() for p in model.parameters()) / 1e9
     if total_params > 20 or args.dynamic:
@@ -358,8 +556,8 @@ if __name__ == '__main__':
     print(f'[test] image_size: {image_size}')
     print(f'[test] template: {model.config.template}')
     print(f'[test] dynamic_image_size: {args.dynamic}')
+    print(f'[test] paper_sixview_tiles: {args.paper_sixview_tiles}')
     print(f'[test] use_thumbnail: {use_thumbnail}')
     print(f'[test] max_num: {args.max_num}')
 
     evaluate_chat_model()
-

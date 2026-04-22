@@ -2,21 +2,60 @@ import os
 import re
 import json
 import ast
+import time
+import threading
 import pandas as pd
 from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor
 from openai import OpenAI
 
+def load_simple_dotenv(dotenv_path):
+    if not os.path.exists(dotenv_path):
+        return
+    with open(dotenv_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            os.environ.setdefault(key, value)
+
+
+load_simple_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+
 # OpenAI API key (replace with a secure method)
-openai_api_key = ""
-client = OpenAI(api_key=openai_api_key)
+openai_api_key = os.environ.get("OPENAI_API_KEY", "")
+openai_base_url = os.environ.get("OPENAI_BASE_URL") or None
+client = OpenAI(api_key=openai_api_key, base_url=openai_base_url)
+judge_model = os.environ.get("DRIVELMMO1_JUDGE_MODEL", "gpt-4o-mini")
+judge_max_tokens = int(os.environ.get("DRIVELMMO1_JUDGE_MAX_TOKENS", "500"))
+# Default to serial judge calls so the API endpoint is not overloaded unless
+# the caller explicitly opts into higher concurrency.
+eval_num_workers = int(os.environ.get("DRIVELMMO1_EVAL_NUM_WORKERS", "1"))
+eval_max_retries = int(os.environ.get("DRIVELMMO1_EVAL_MAX_RETRIES", "3"))
+eval_retry_backoff = float(os.environ.get("DRIVELMMO1_EVAL_RETRY_BACKOFF", "2.0"))
+eval_resume = os.environ.get("DRIVELMMO1_EVAL_RESUME", "1").lower() not in {"0", "false", "no"}
 
 # Define input and output file paths
-input_file = "./DriveLMMo1-results.json"  
-output_file = "DriveLMMo1-results_result.json"  
-csv_output_file = "DriveLMMo1-results_result.csv"
+input_file = os.environ.get("DRIVELMMO1_RESULTS", "./results/DriveLMMo1-results.json")
+output_file = os.environ.get("DRIVELMMO1_EVAL_JSON", "results/DriveLMMo1-results_result.json")
+csv_output_file = os.environ.get("DRIVELMMO1_EVAL_CSV", "results/DriveLMMo1-results_result.csv")
+progress_file = os.environ.get(
+    "DRIVELMMO1_EVAL_PROGRESS",
+    os.path.splitext(output_file)[0] + "_progress.jsonl",
+)
+failed_file = os.environ.get(
+    "DRIVELMMO1_EVAL_FAILED",
+    os.path.splitext(output_file)[0] + "_failed.jsonl",
+)
+summary_file = os.environ.get(
+    "DRIVELMMO1_EVAL_SUMMARY",
+    os.path.splitext(output_file)[0] + "_summary.json",
+)
 
-dataset = "./ReasoningDriveLM_TEST.json"
+dataset = os.environ.get("DRIVELMMO1_DATASET", "./datasets/drivelmmo1/annotations/DriveLMMo1_TEST.json")
 
 # System prompt for evaluation
 system_prompt = """
@@ -230,14 +269,49 @@ def evaluate_steps(question, ground_truth, llm_response):
     ]
 
     response = client.chat.completions.create(
-        model="gpt-4o-mini",
+        model=judge_model,
         messages=messages,
         response_format=response_format,
-        max_tokens=500,
+        max_tokens=judge_max_tokens,
         temperature=0.0,
     )
     
     return response.choices[0].message.content
+
+
+def parse_judge_response(raw_text):
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_ -]*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text)
+        text = text.strip()
+    try:
+        res = json.loads(text)
+    except Exception:
+        res = ast.literal_eval(text)
+
+    if "Commonsense Reasoning" not in res and "Commonsense" in res:
+        res["Commonsense Reasoning"] = res.pop("Commonsense")
+    return res
+
+
+def append_jsonl(path, item):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        f.flush()
+
+
+def load_existing_jsonl(path):
+    if not os.path.exists(path):
+        return []
+    rows = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rows.append(json.loads(line))
+    return rows
 
 with open(input_file, "r", encoding="utf-8") as f:
     data = json.load(f)
@@ -258,17 +332,23 @@ for item in dataset:
 
 # List to store results
 evaluation_results = []
+existing_results = load_existing_jsonl(progress_file) if eval_resume else []
+completed_by_id = {item["id"]: item for item in existing_results if item.get("id")}
+completed_ids = set(completed_by_id.keys())
+file_lock = threading.Lock()
 
 # Function to process each file
 def process_file(item):
-    question = item["question"]
-    idx = item["idx"]
+    idx = item.get("idx", item.get("id"))
+    question = data_dict.get(idx, {}).get("question", item.get("question", ""))
     
     if idx not in valid_ids:
         return None
+    if idx in completed_ids:
+        return completed_by_id[idx]
     
     ground_truth = "**Step-by-Step Reasoning**: "+ data_dict[idx]['steps'] + " **Final Answer**: " + data_dict[idx]["final_answer"]
-    llm_response = item["llm-response"]
+    llm_response = item.get("llm-response", item.get("answer", ""))
             
     gt_final_answer = data_dict[idx]['final_answer']
     llm_final_answer = extract_final_answer(llm_response)
@@ -287,12 +367,25 @@ def process_file(item):
             mcq = 0
             
     # Evaluate steps
+    last_error = None
     res = {}
-    try:
-        res = evaluate_steps(question, ground_truth, llm_response)
-        res = ast.literal_eval(res)
-    except Exception as e:
-        print(f"Error processing item {idx}: {e}")
+    for attempt in range(eval_max_retries):
+        try:
+            res = evaluate_steps(question, ground_truth, llm_response)
+            res = parse_judge_response(res)
+            break
+        except Exception as e:
+            last_error = str(e)
+            if attempt + 1 < eval_max_retries:
+                time.sleep(eval_retry_backoff * (attempt + 1))
+    else:
+        failure = {
+            "id": idx,
+            "error": last_error,
+        }
+        with file_lock:
+            append_jsonl(failed_file, failure)
+        print(f"Error processing item {idx}: {last_error}")
         return None
     
     res["id"] = idx
@@ -300,15 +393,21 @@ def process_file(item):
     res["ground_truth"] = ground_truth
     res["llm_response"] = llm_response
     res["mcq"] = mcq
+    with file_lock:
+        append_jsonl(progress_file, res)
     
     return res
 
 # Process files in parallel
-with ThreadPoolExecutor() as executor:
+with ThreadPoolExecutor(max_workers=eval_num_workers) as executor:
     results = list(tqdm(executor.map(process_file, data), total=len(data), desc="Processing"))
 
 # Remove None values from results
 results = [r for r in results if r is not None]
+
+num_total = len(data)
+num_scored = len(results)
+num_failed = num_total - num_scored
 
 # Save results to JSON
 with open(output_file, "w", encoding="utf-8") as f_out:
@@ -318,14 +417,50 @@ with open(output_file, "w", encoding="utf-8") as f_out:
 df = pd.DataFrame(results)
 df.to_csv(csv_output_file, index=False)
 
-# Accuracy for MCQs
-df_mcq = df[df["mcq"] != -1]
-mcq_accuracy = df_mcq["mcq"].mean() 
-print(f"MCQ Accuracy: {mcq_accuracy:.2%}") 
+mcq_accuracy = None
+percentage_correct = 0.0
+overall_score_mean = None
 
-# Normalized step evaluation
-max_score = 10  
-percentage_correct = (df["Overall Score"].sum() / (len(df) * max_score)) * 100
-print(f"Percentage of correct steps (normalized): {percentage_correct:.2f}%")
+if len(df) > 0 and "mcq" in df.columns and "Overall Score" in df.columns:
+    # Accuracy for MCQs
+    df_mcq = df[df["mcq"] != -1]
+    mcq_accuracy = df_mcq["mcq"].mean()
+    if pd.notna(mcq_accuracy):
+        print(f"MCQ Accuracy: {mcq_accuracy:.2%}")
+    else:
+        print("MCQ Accuracy: N/A")
+
+    # Normalized step evaluation
+    max_score = 10
+    percentage_correct = (df["Overall Score"].sum() / (len(df) * max_score)) * 100
+    overall_score_mean = float(df["Overall Score"].mean())
+    print(f"Percentage of correct steps (normalized): {percentage_correct:.2f}%")
+else:
+    print("MCQ Accuracy: N/A")
+    print("Percentage of correct steps (normalized): N/A")
+
+print(f"Coverage: {num_scored}/{num_total} ({(100.0 * num_scored / max(1, num_total)):.2f}%)")
+
+with open(summary_file, "w", encoding="utf-8") as f_out:
+    json.dump(
+        {
+            "input_file": input_file,
+            "output_file": output_file,
+            "csv_output_file": csv_output_file,
+            "progress_file": progress_file,
+            "failed_file": failed_file,
+            "judge_model": judge_model,
+            "num_total": num_total,
+            "num_scored": num_scored,
+            "num_failed": num_failed,
+            "coverage": num_scored / max(1, num_total),
+            "mcq_accuracy": float(mcq_accuracy) if pd.notna(mcq_accuracy) else None,
+            "percentage_correct_normalized": float(percentage_correct),
+            "overall_score_mean": overall_score_mean,
+        },
+        f_out,
+        indent=2,
+        ensure_ascii=False,
+    )
 
 print(f"Results saved: JSON -> {output_file}, CSV -> {csv_output_file}")
